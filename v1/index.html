@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>DeadHUD storage</title>
+</head>
+<body>
+<p>DeadHUD keeps its settings here, in this browser's storage on your PC. This page sends nothing anywhere.</p>
+<script>
+"use strict";
+// DeadHUD's storage page, protocol DH1 (see ../README.md).
+// Request, in the URL fragment: DH1.<op>.<id>.<payload>.<sum>
+//   op       hello | load | save | clear
+//   id       the request's id, 1 to 32 of [A-Za-z0-9_-]
+//   payload  base64url of UTF-8 JSON; empty except for save
+//   sum      FNV-1a 32 of "<op>.<id>.<payload>", 8 lowercase hex digits
+// Reply, in document.title: DH1.<id>.<ok|err>.<base64url of UTF-8 JSON>
+// The page touches only KEY and PREV, and runs no code it receives.
+(function () {
+  var KEY = "deadhud.settings.v1";
+  var PREV = KEY + ".prev";
+  var MAX_BYTES = 32768;
+  var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  var ID = /^[A-Za-z0-9_-]{1,32}$/;
+  var PAYLOAD = /^[A-Za-z0-9_-]*$/;
+
+  function fnv1a(text) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i) & 0xff;
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return ("0000000" + h.toString(16)).slice(-8);
+  }
+
+  function utf8Encode(text) {
+    var out = [];
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+        var d = text.charCodeAt(i + 1);
+        if (d >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }
+      }
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return out;
+  }
+
+  function utf8Decode(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length;) {
+      var b = bytes[i++], n, c;
+      if (b < 0x80) { out += String.fromCharCode(b); continue; }
+      if (b >= 0xf0 && b < 0xf8) { n = 3; c = b & 7; }
+      else if (b >= 0xe0) { n = 2; c = b & 15; }
+      else if (b >= 0xc0) { n = 1; c = b & 31; }
+      else throw new Error("bad utf-8");
+      if (i + n > bytes.length) throw new Error("bad utf-8");
+      for (var k = 0; k < n; k++) {
+        var x = bytes[i++];
+        if ((x & 0xc0) !== 0x80) throw new Error("bad utf-8");
+        c = (c << 6) | (x & 63);
+      }
+      if (c > 0x10ffff) throw new Error("bad utf-8");
+      if (c >= 0x10000) { c -= 0x10000; out += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 1023)); }
+      else out += String.fromCharCode(c);
+    }
+    return out;
+  }
+
+  function b64Encode(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length; i += 3) {
+      var n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+      out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63];
+      if (i + 1 < bytes.length) out += B64[(n >> 6) & 63];
+      if (i + 2 < bytes.length) out += B64[n & 63];
+    }
+    return out;
+  }
+
+  function b64Decode(text) {
+    if (text.length % 4 === 1) throw new Error("bad base64url");
+    var bytes = [];
+    for (var i = 0; i < text.length; i += 4) {
+      var chunk = text.slice(i, i + 4), n = 0;
+      for (var k = 0; k < 4; k++) n = (n << 6) | (k < chunk.length ? B64.indexOf(chunk[k]) : 0);
+      bytes.push((n >> 16) & 255);
+      if (chunk.length > 2) bytes.push((n >> 8) & 255);
+      if (chunk.length > 3) bytes.push(n & 255);
+      // Unused low bits must be zero, so every payload has one spelling.
+      if (chunk.length === 2 && (n & 0xffff)) throw new Error("bad base64url");
+      if (chunk.length === 3 && (n & 0xff)) throw new Error("bad base64url");
+    }
+    return bytes;
+  }
+
+  function reply(id, ok, value) {
+    document.title = "DH1." + id + "." + (ok ? "ok" : "err") + "." + b64Encode(utf8Encode(JSON.stringify(value)));
+  }
+
+  function load() {
+    var text = localStorage.getItem(KEY);
+    if (text === null) return null;
+    return JSON.parse(text);
+  }
+
+  function save(payload) {
+    var text = utf8Decode(b64Decode(payload));
+    if (text.length > MAX_BYTES || utf8Encode(text).length > MAX_BYTES) throw new Error("too large");
+    var doc = JSON.parse(text);
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("not an object");
+    var old = localStorage.getItem(KEY);
+    if (old !== null) localStorage.setItem(PREV, old);
+    localStorage.setItem(KEY, JSON.stringify(doc));
+    return { saved: true };
+  }
+
+  function clear() {
+    var old = localStorage.getItem(KEY);
+    if (old !== null) localStorage.setItem(PREV, old);
+    localStorage.removeItem(KEY);
+    return null;
+  }
+
+  function handle() {
+    var frame = String(location.hash || "").replace(/^#/, "");
+    if (!frame) return;
+    var parts = frame.split(".");
+    var id = parts.length > 2 && ID.test(parts[2]) ? parts[2] : "0";
+    try {
+      if (parts.length !== 5 || parts[0] !== "DH1") throw new Error("not a DH1 request");
+      var op = parts[1], payload = parts[3];
+      if (!ID.test(parts[2])) throw new Error("bad id");
+      if (!PAYLOAD.test(payload)) throw new Error("bad payload");
+      if (fnv1a(op + "." + id + "." + payload) !== parts[4]) throw new Error("bad checksum");
+      if (op !== "save" && payload !== "") throw new Error("unexpected payload");
+      if (op === "hello") return reply(id, true, { protocol: "DH1", key: KEY });
+      if (op === "load") return reply(id, true, load());
+      if (op === "save") return reply(id, true, save(payload));
+      if (op === "clear") return reply(id, true, clear());
+      throw new Error("unknown op");
+    } catch (e) {
+      reply(id, false, { error: String((e && e.message) || e).slice(0, 120) });
+    }
+  }
+
+  addEventListener("load", handle);
+  addEventListener("hashchange", handle);
+})();
+</script>
+</body>
+</html>
